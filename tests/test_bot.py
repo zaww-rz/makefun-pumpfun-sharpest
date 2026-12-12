@@ -1,4 +1,4 @@
-"""Unit + smoke tests for the accelerating-inflow bot (stdlib unittest only).
+"""Unit + smoke tests for the tournament (aggressive) bot (stdlib unittest only).
 
 Run:  PYTHONHASHSEED=0 python3 -P -s -m unittest discover -s tests -v
 from the repository root. The smoke test runs main.py as a subprocess on a
@@ -38,7 +38,13 @@ _TEST_PARAMS = {
     "STAKE_LAMPORTS": SOL // 10, "ADD_LAMPORTS": SOL // 10,
     "MAX_POS_LAMPORTS": 2 * SOL // 5, "MAX_EXPOSURE_LAMPORTS": 2 * SOL,
     "MIN_BUY_LAMPORTS": SOL // 100, "STOP_LOSS_BPS": 1000,
-    "TRAIL_BPS": 2000, "TRAIL_ARM_BPS": 500, "MAX_HOLD_SLOTS": 1800,
+    "TRAIL_BPS": 2000, "TRAIL_ARM_PCT": 130, "TRAIL_MID_BPS": 2500,
+    "TRAIL_MID_ARM_PCT": 140, "MAX_REAL_SOL_LAMPORTS": 25 * SOL, "MAX_HOLD_SLOTS": 1800,
+    "PYRAMID_MIN_MARK_PCT": 200, "TIME_STOP_SLOTS": 1500,
+    "TIME_STOP_MIN_MARK_PCT": 105, "DD_FLOOR_PCT": 55,
+    "DD_NO_ENTRY_PCT": 30, "DD_FLATTEN_PCT": 40,
+    "FLATTEN_SLIPPAGE_BPS": 5000, "FILLER_LAMPORTS": SOL // 50,
+    "FILLER_MIN_REAL_LAMPORTS": 15 * SOL, "FILLER_HOLD_SLOTS": 15,
     "BUY_SLIPPAGE_BPS": 1000, "SELL_SLIPPAGE_BPS": 2000,
     "COOLDOWN_SLOTS": 600, "MAX_NEW_PER_BATCH": 2,
 }
@@ -164,25 +170,28 @@ def entry_scenario(m):
 
 
 class TestConfig(unittest.TestCase):
-    def test_shipped_params_are_final_c6(self):
-        """Pin the swept finalist config (C6) so tuning drift fails loudly."""
+    def test_shipped_params_are_aggressive_a3(self):
+        """Pin the aggressive tournament config (A3) so drift fails loudly."""
         p = shipped_params()
-        self.assertEqual(p["STAKE_LAMPORTS"], 50_000_000)
-        self.assertEqual(p["MAX_POS_LAMPORTS"], 50_000_000)  # == STAKE: no adds
+        self.assertEqual(p["STAKE_LAMPORTS"], 250_000_000)
+        self.assertEqual(p["MAX_POS_LAMPORTS"], 2_000_000_000)
         self.assertEqual(p["MIN_REAL_SOL_LAMPORTS"], 5_000_000_000)
         self.assertEqual(p["MIN_NET_SOL_LAMPORTS"], 1_000_000_000)
         self.assertEqual(p["MIN_BUYERS"], 6)
         self.assertEqual(p["MIN_UP_BPS"], 1000)
-        self.assertEqual(p["STOP_LOSS_BPS"], 500)
-        self.assertEqual(p["TRAIL_BPS"], 1000)
-        self.assertEqual(p["TRAIL_ARM_BPS"], 300)
-        self.assertEqual(p["MAX_HOLD_SLOTS"], 600)
+        self.assertEqual(p["STOP_LOSS_BPS"], 1000)
+        self.assertEqual(p["TRAIL_BPS"], 3500)
+        self.assertEqual(p["TRAIL_ARM_PCT"], 200)
+        self.assertEqual(p["PYRAMID_MIN_MARK_PCT"], 200)
+        self.assertEqual(p["DD_FLOOR_PCT"], 55)
+        self.assertEqual(p["DD_FLATTEN_PCT"], 40)
+        self.assertEqual(p["MAX_HOLD_SLOTS"], 14400)
 
 
 class TestEntry(unittest.TestCase):
     def test_entry_fires_only_when_all_gates_pass(self):
         m = mint("M1")
-        orders = drive(botmod.AccelBot(), entry_scenario(m))
+        orders = drive(botmod.TournamentBot(), entry_scenario(m))
         for i in range(5):
             self.assertEqual(orders[i], [], f"batch {i} must not buy")
         self.assertEqual(len(orders[5]), 1)
@@ -197,12 +206,12 @@ class TestEntry(unittest.TestCase):
         m = mint("M2")
         batches = entry_scenario(m)
         batches[0] = batch_msg(0, 1500, [create(m, 1500)])  # age 200 at 1700
-        orders = drive(botmod.AccelBot(), batches)
+        orders = drive(botmod.TournamentBot(), batches)
         self.assertEqual([o for per in orders for o in per], [])
 
     def test_entry_blocked_when_inflow_not_accelerating(self):
         m = mint("M3")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         batches = [
             batch_msg(0, 1000, [create(m, 1000)]),
             # heavy first half (0.6 SOL), light second half (0.15 SOL)
@@ -217,7 +226,7 @@ class TestEntry(unittest.TestCase):
 
     def test_cooldown_blocks_reentry(self):
         m = mint("M4")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         bot.cooldown[m] = 1700 + 600  # exited at slot 1700
         orders = drive(bot, entry_scenario(m))
         self.assertEqual([o for per in orders for o in per], [])
@@ -226,7 +235,7 @@ class TestEntry(unittest.TestCase):
 class TestExits(unittest.TestCase):
     def test_stop_loss_sells_whole_position(self):
         m = mint("M5")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         tokens = 1_000_000_000_000
         batches = [
             batch_msg(0, 1000, [create(m, 1000)]),
@@ -246,7 +255,7 @@ class TestExits(unittest.TestCase):
 
     def test_trailing_stop_only_after_arm(self):
         m = mint("M6")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         tokens = 4_000_000_000_000
         cost = 100_000_000
         batches = [
@@ -265,7 +274,7 @@ class TestExits(unittest.TestCase):
 
     def test_max_hold_sells_flat_position(self):
         m = mint("M7")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         tokens = 4_000_000_000_000
         cost = 100_000_000
         batches = [
@@ -284,19 +293,128 @@ class TestExits(unittest.TestCase):
 class TestPyramid(unittest.TestCase):
     def test_pyramid_adds_when_price_up_and_inflow_positive(self):
         m = mint("M8")
-        bot = botmod.AccelBot()
+        bot = botmod.TournamentBot()
         tokens = 4_000_000_000_000
         cost = 100_000_000
+        batches = [
+            batch_msg(0, 1000, [create(m, 1000)]),
+            batch_msg(1, 1100, [trade(m, 1100, 42_000_000_000, True, user("A"), 200_000_000)],
+                      acct=account(positions=[(m, tokens, cost)])),
+        ]
+        orders = drive(bot, batches)
+        self.assertEqual(len(orders[1]), 1)
+        self.assertEqual(orders[1][0]["side"], "buy")
+        # mark ~219M >= 200% of cost: confirmed runner. 1% of 12 SOL real
+        # reserves caps the add at 0.12 SOL.
+        self.assertEqual(orders[1][0]["quote_lamports"], "120000000")
+
+
+class TestDrawdownGuard(unittest.TestCase):
+    def test_no_new_entries_in_drawdown(self):
+        m = mint("D1")
+        bot = botmod.TournamentBot()
+        bot.peak_equity = 10 * SOL
+        batches = entry_scenario(m)
+        for b in batches:  # equity 6.5 SOL vs peak 10 -> DD 35% >= 30%
+            b["account"] = account(cash=13 * SOL // 2)
+        orders = drive(bot, batches)
+        self.assertEqual([o for per in orders for o in per], [])
+
+    def test_flatten_at_deep_drawdown(self):
+        m = mint("D2")
+        bot = botmod.TournamentBot()
+        bot.peak_equity = 10 * SOL
+        tokens = 4_000_000_000_000
+        # cash 5.4 SOL + mark ~0.112 SOL -> equity ~5.51, DD ~45% >= 40%
+        batches = [
+            batch_msg(0, 1000, [create(m, 1000)],
+                      acct=account(cash=54 * SOL // 10,
+                                   positions=[(m, tokens, 100_000_000)])),
+            batch_msg(1, 1100, [], [mark(m, 1100, 30_000_000_000)],
+                      acct=account(cash=54 * SOL // 10,
+                                   positions=[(m, tokens, 100_000_000)])),
+        ]
+        orders = drive(bot, batches)
+        # Synthetic drive never applies fills, so the position persists and
+        # the flatten sell repeats; assert the first batch's sell.
+        self.assertEqual(len(orders[0]), 1)
+        self.assertEqual(orders[0][0]["side"], "sell")
+        self.assertEqual(orders[0][0]["max_slippage_bps"], 5000)  # flatten
+
+    def test_exposure_invariant_caps_buy(self):
+        # Equity 10, peak 10 -> room = 10 - 5.5 - invested. With 4.45 SOL
+        # already invested, a new buy may spend at most 0.05 SOL.
+        m = mint("D3")
+        other = mint("D4")
+        bot = botmod.TournamentBot()
+        batches = entry_scenario(m)
+        held = [(other, 4_000_000_000_000, 445 * SOL // 100)]
+        for b in batches:
+            b["account"] = account(cash=10 * SOL - 445 * SOL // 100,
+                                   positions=held)
+        # mark the held coin at cost so equity stays 10 SOL
+        batches[5]["marks"] = [mark(other, 1700, 30_000_000_000)]
+        orders = drive(bot, batches)
+        buys = [o for per in orders for o in per if o["side"] == "buy"]
+        for buy in buys:
+            self.assertLessEqual(int(buy["quote_lamports"]), 50_000_000)
+
+
+class TestTimeStopAndPyramidGate(unittest.TestCase):
+    def test_time_stop_recycles_dead_ticket(self):
+        m = mint("T1")
+        bot = botmod.TournamentBot()
+        tokens = 4_000_000_000_000
+        cost = 100_000_000  # mark at vq=30e9 is ~111.8M = 111.8% of cost
+        batches = [
+            batch_msg(0, 1000, [create(m, 1000)]),
+            batch_msg(1, 2000, [], [mark(m, 2000, 29_000_000_000)],
+                      acct=account(positions=[(m, tokens, cost)])),
+            # held 1600 slots (> TIME_STOP 1500), mark ~104M < 110% -> sell
+            batch_msg(2, 3600, [], [mark(m, 3600, 29_000_000_000)],
+                      acct=account(positions=[(m, tokens, cost)])),
+        ]
+        orders = drive(bot, batches)
+        self.assertEqual(orders[1], [])
+        self.assertEqual(len(orders[2]), 1)
+        self.assertEqual(orders[2][0]["side"], "sell")
+
+    def test_no_pyramid_below_confirmed_strength(self):
+        m = mint("T2")
+        bot = botmod.TournamentBot()
+        tokens = 4_000_000_000_000
+        cost = 100_000_000
+        # vq=33e9 -> mark ~135M = 135% of cost < 200% gate: no add
         batches = [
             batch_msg(0, 1000, [create(m, 1000)]),
             batch_msg(1, 1100, [trade(m, 1100, 33_000_000_000, True, user("A"), 200_000_000)],
                       acct=account(positions=[(m, tokens, cost)])),
         ]
         orders = drive(bot, batches)
-        self.assertEqual(len(orders[1]), 1)
-        self.assertEqual(orders[1][0]["side"], "buy")
-        # 1% of 3 SOL real reserves caps the 0.10 SOL add at 0.03 SOL
-        self.assertEqual(orders[1][0]["quote_lamports"], "30000000")
+        self.assertEqual([o for per in orders for o in per], [])
+
+
+class TestGuardrailFiller(unittest.TestCase):
+    def test_filler_round_trip_when_pace_behind(self):
+        m = mint("F1")
+        bot = botmod.TournamentBot()
+        tokens = 1_000_000_000_000
+        batches = [
+            batch_msg(0, 0, []),
+            batch_msg(1, 24900, [create(m, 24900)]),
+            # elapsed 25000 slots, 0 coins done, pace needs 6: filler buy on
+            # a liquid curve (real reserves 25 SOL). Age 100 < MIN_AGE, so
+            # this cannot be a normal entry.
+            batch_msg(2, 25000, [trade(m, 25000, 55_000_000_000, True, user("A"), 100_000_000)]),
+            batch_msg(3, 25030, [], [mark(m, 25030, 55_000_000_000)],
+                      acct=account(positions=[(m, tokens, 20_000_000)])),
+        ]
+        orders = drive(bot, batches)
+        self.assertEqual(len(orders[2]), 1)
+        self.assertEqual(orders[2][0]["side"], "buy")
+        self.assertEqual(orders[2][0]["quote_lamports"], "20000000")
+        self.assertEqual(len(orders[3]), 1)
+        self.assertEqual(orders[3][0]["side"], "sell")
 
 
 class TestSmokeDeterminism(unittest.TestCase):
