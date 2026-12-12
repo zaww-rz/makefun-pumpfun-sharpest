@@ -1,0 +1,18 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: compile
+        run: python3 -m py_compile main.py vendor/makefun_bot.py
+      - name: unit + determinism smoke tests
+        run: PYTHONHASHSEED=0 python3 -P -s -m unittest discover -s tests -v
